@@ -46,6 +46,3 @@ if __name__ == "__main__":
     main(args.notebooks, args.pdf_filename)
 
 
-
-import numpy as np
-print('how are you')

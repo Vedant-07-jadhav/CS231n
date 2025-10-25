@@ -247,21 +247,15 @@ class FullyConnectedNet(object):
         # parameters should be initialized to zeros.                               #
         ############################################################################
         # First layer
-        self.params['W_1'] = weight_scale * np.random.randn(input_dim, hidden_dims[0])
-        self.params['b_1'] = np.zeros(hidden_dims[0])
-
-        # Hidden layers
-        for i in range(len(hidden_dims) - 1):
-            self.params[f'W_{i+2}'] = weight_scale * np.random.randn(hidden_dims[i], hidden_dims[i+1])
-            self.params[f'b_{i+2}'] = np.zeros(hidden_dims[i+1])
+        dims = [input_dim] + list(hidden_dims) + [num_classes]
+        for i in range(1, self.num_layers + 1):
+            self.params[f'W{i}'] = weight_scale * np.random.randn(dims[i-1], dims[i])
+            self.params[f'b{i}'] = np.zeros(dims[i])
             
-        # Output layer
-        self.params[f'W_{self.num_layers}'] = weight_scale * np.random.randn(hidden_dims[-1], num_classes)
-        self.params[f'b_{self.num_layers}'] = np.zeros(num_classes)
-        
-        if self.normalization == "batchnorm":
-            self.params[f'gamma_{i}'] = np.ones(hidden_dims[i])  # Should be ones, not random!
-            self.params[f'beta_{i}'] = np.zeros(hidden_dims[i])
+        if self.normalization == "batchnorm" or self.normalization == "layernorm":
+            for i in range(1, self.num_layers):  # Only for hidden layers
+                self.params[f'gamma{i}'] = np.ones(dims[i])
+                self.params[f'beta{i}'] = np.zeros(dims[i]) 
         ############################################################################
         #                             END OF YOUR CODE                             #
         ############################################################################
@@ -318,7 +312,10 @@ class FullyConnectedNet(object):
         if self.normalization == "batchnorm":
             for bn_param in self.bn_params:
                 bn_param["mode"] = mode
-        scores = None
+        
+        # Forward pass
+        caches = []
+        x_current = X
         ############################################################################
         # TODO: Implement the forward pass for the fully connected net, computing  #
         # the class scores for X and storing them in the scores variable.          #
@@ -331,17 +328,32 @@ class FullyConnectedNet(object):
         # self.bn_params[1] to the forward pass for the second batch normalization #
         # layer, etc.                                                              #
         ############################################################################
-        x_current = X
-        for i in range(1, self.num_layers-1):
-            h = affine_forward(x_current, self.params[f'W_{i}'], self.params[f'b_{i}'])[0]
+        for i in range(1, self.num_layers):
+            w, b = self.params[f'W{i}'], self.params[f'b{i}']
+            x_current, cache = affine_forward(x_current, w, b)
+            caches.append(('affine', cache))
+            
+            # Batch/layer normalization
             if self.normalization == "batchnorm":
-                h = batchnorm_forward(h, self.params[f'gamma_{i}'], self.params[f'beta_{i}'], self.bn_params[i])[0]
-            h = relu_forward(h)[0]
+                gamma, beta = self.params[f'gamma{i}'], self.params[f'beta{i}']
+                x_current, cache = batchnorm_forward(x_current, gamma, beta, self.bn_params[i-1])
+                caches.append(('batchnorm', cache))
+            elif self.normalization == "layernorm":
+                gamma, beta = self.params[f'gamma{i}'], self.params[f'beta{i}']
+                x_current, cache = layernorm_forward(x_current, gamma, beta, self.bn_params[i-1])
+                caches.append(('layernorm', cache))
+            
+            # ReLU
+            x_current, cache = relu_forward(x_current)
+            caches.append(('relu', cache))
+            
+            # Dropout
             if self.use_dropout:
-                h = dropout_forward(h, self.dropout_param)[0]
-            x_current = h
-        # Final layer (no ReLU or dropout)  
-        scores = affine_forward(x_current, self.params[f'W_{self.num_layers-1}'], self.params[f'b_{self.num_layers-1}'])[0]            
+                x_current, cache = dropout_forward(x_current, self.dropout_param)
+                caches.append(('dropout', cache))
+        w, b = self.params[f'W{self.num_layers}'], self.params[f'b{self.num_layers}']
+        scores, cache = affine_forward(x_current, w, b)
+        caches.append(('affine', cache))
         ############################################################################
         #                             END OF YOUR CODE                             #
         ############################################################################
@@ -364,18 +376,60 @@ class FullyConnectedNet(object):
         # automated tests, make sure that your L2 regularization includes a factor #
         # of 0.5 to simplify the expression for the gradient.                      #
         ############################################################################
+        N = X.shape[0]
         shift_scores = scores - np.max(scores, axis=1, keepdims=True)
         exp_scores = np.exp(shift_scores)
-        p = exp_scores/np.sum(exp_scores, axis=1, keepdims=True) # (N, c)
+        probs = exp_scores / np.sum(exp_scores, axis=1, keepdims=True)
         
-        N = X.shape[0]
-        correct_log_probs = -np.log(p[range(N), y])  # Only take log of correct class
+        correct_log_probs = -np.log(probs[np.arange(N), y])
         data_loss = np.sum(correct_log_probs) / N
-        sum = 0
-        for i in range(1, self.num_layers):
-            sum += np.sum(self.params[f'W_{i}'] ** 2)
+        
+        # Add L2 regularization to loss
+        reg_loss = 0.0
+        for i in range(1, self.num_layers + 1):
+            reg_loss += np.sum(self.params[f'W{i}'] ** 2)
+        loss = data_loss + 0.5 * self.reg * reg_loss
+        
+        # Backward pass through softmax
+        dscores = probs.copy()
+        dscores[np.arange(N), y] -= 1
+        dscores /= N
+        
+        # Backward through final affine layer
+        dx = dscores
+        cache_type, cache = caches.pop()
+        dx, dw, db = affine_backward(dx, cache)
+        grads[f'W{self.num_layers}'] = dw + self.reg * self.params[f'W{self.num_layers}']
+        grads[f'b{self.num_layers}'] = db
+        
+        # Backward through hidden layers
+        for i in range(self.num_layers - 1, 0, -1):
+            # Dropout backward
+            if self.use_dropout:
+                cache_type, cache = caches.pop()
+                dx = dropout_backward(dx, cache)
             
-        loss = data_loss + 0.5 * self.reg * sum
+            # ReLU backward
+            cache_type, cache = caches.pop()
+            dx = relu_backward(dx, cache)
+            
+            # Batch/layer norm backward
+            if self.normalization == "batchnorm":
+                cache_type, cache = caches.pop()
+                dx, dgamma, dbeta = batchnorm_backward(dx, cache)
+                grads[f'gamma{i}'] = dgamma
+                grads[f'beta{i}'] = dbeta
+            elif self.normalization == "layernorm":
+                cache_type, cache = caches.pop()
+                dx, dgamma, dbeta = layernorm_backward(dx, cache)
+                grads[f'gamma{i}'] = dgamma
+                grads[f'beta{i}'] = dbeta
+            
+            # Affine backward
+            cache_type, cache = caches.pop()
+            dx, dw, db = affine_backward(dx, cache)
+            grads[f'W{i}'] = dw + self.reg * self.params[f'W{i}']
+            grads[f'b{i}'] = db
         ############################################################################
         #                             END OF YOUR CODE                             #
         ############################################################################
